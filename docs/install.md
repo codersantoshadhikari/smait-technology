@@ -37,6 +37,20 @@ Licences and other side files are installed inside the package directory and
 are not linked. Removing a package unlinks only what points back into it, so a
 manual page or completion installed by your distribution is left alone.
 
+A desktop entry is linked into the desktop directory (`desktop_path`, for a
+user by default `~/.local/share/applications`) with `-soar` added to its name,
+as in `nvim-soar.desktop`, and its `Exec` runs the installed command. A desktop
+matches a window to its entry by the entry's `StartupWMClass`, or by the
+entry's file name when it has none. Thus soar adds `StartupWMClass` with the
+upstream name of the entry to an entry that has none, so that the window can
+keep its icon in the dock or taskbar. This works when the app names its windows
+after its entry, as the file name fallback expects. Another entry with that
+name is the same app, so both entries can stay, and the desktop chooses which
+of them represents its windows. An onelf package stores its entries under its
+own names, such as `default.desktop`, not under the name the app uses. Thus
+soar cannot tell the window class from the name, and does not add
+`StartupWMClass` to these entries.
+
 ### onelf dependency sets
 
 An onelf package can run on a shared dependency set, such as GTK, instead of
@@ -161,7 +175,6 @@ When installing from a URL, Soar attempts to automatically detect package metada
 | `--name` | Override the package name |
 | `--version` | Override the version |
 | `--pkg-type` | Override the package type (e.g., appimage, flatimage, archive) |
-| `--pkg-id` | Override the package ID |
 | `--binary-only` | Install only binaries, skip other files |
 | `--no-verify` | Skip checksum and signature verification |
 | `--portable [DIR]` | Set portable dir for home & config (optional value) |
@@ -194,6 +207,14 @@ URL with `--force`. This replaces the installed release:
 ```sh
 soar add https://example.com/releases/myapp-1.0.0.appimage
 soar add https://example.com/releases/myapp-1.1.0.appimage --force
+```
+
+To keep the installed release, install the newer one with `--keep` instead.
+Both releases stay installed, the newer one runs, and
+[`soar use`](./use.md) switches between them:
+
+```sh
+soar add https://example.com/releases/myapp-1.1.0.appimage --keep
 ```
 
 A query in the URL can select the file, as in `download?file=myapp.appimage`.
@@ -298,6 +319,17 @@ Example: install the `bat` package even if it already exists.
 soar add bat --force
 ```
 
+### Keep other versions
+
+`--keep` installs a package beside the versions that are already installed,
+instead of in their place. Without a version, it installs the newest version.
+The new install runs, and [`soar use`](./use.md) switches between the
+versions.
+
+```sh
+soar add bat --keep
+```
+
 ### Binary-only installation
 
 By default, Soar extracts all files from a package. The `--binary-only` flag skips extracting non-essential files to save disk space.
@@ -386,22 +418,6 @@ Example: install a package from a trusted development build.
 ```sh
 soar add https://internal.example.com/builds/myapp.appimage --no-verify
 ```
-
-### Package ID override
-
-To explicitly specify the package ID, useful when multiple packages share the same name, use the `--pkg-id` flag.
-
-```sh
-soar add <package> --pkg-id <package_id>
-```
-
-Example: install `cat` from a specific package ID.
-
-```sh
-soar add cat --pkg-id git.busybox.net.busybox.standalone.glibc
-```
-
-This is equivalent to using the `cat#git.busybox.net.busybox.standalone.glibc` syntax but can be more readable in scripts.
 
 ### Show package information
 
