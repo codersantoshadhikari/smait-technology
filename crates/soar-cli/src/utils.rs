@@ -1,7 +1,10 @@
 use std::{
     fmt::Display,
-    io::{BufRead, Write},
-    sync::{LazyLock, RwLock},
+    io::{self, BufRead, Write},
+    sync::{
+        LazyLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nu_ansi_term::Color::{self, Blue, Green, LightRed, Magenta, Red};
@@ -66,6 +69,21 @@ pub static PROGRESS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(true)
 /// Whether `--json` was passed, so output is machine readable.
 pub static JSON: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
 
+/// Whether output may carry ANSI colors.
+pub fn color_enabled() -> bool {
+    *COLOR.read().unwrap()
+}
+
+/// Whether to print colors, given the `NO_COLOR` variable and whether stdout
+/// and stderr are both terminals.
+///
+/// Any non-empty `NO_COLOR` turns colors off, as <https://no-color.org> asks.
+/// A line is formatted before the stream it goes to is chosen, so a pipe or
+/// file on either stream turns colors off for both.
+pub fn wants_color(no_color: Option<&std::ffi::OsStr>, terminals: bool) -> bool {
+    no_color.is_none_or(|value| value.is_empty()) && terminals
+}
+
 pub fn progress_enabled() -> bool {
     *PROGRESS.read().unwrap()
 }
@@ -74,18 +92,84 @@ pub fn json_enabled() -> bool {
     *JSON.read().unwrap()
 }
 
+static OUTPUT_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Drops output that a closed pipe refused, as stdout is once `head` has read
+/// enough. The command still finishes its work, since stopping part way
+/// through an install would leave it half done. Any other write error panics,
+/// as it does in `println!`.
+///
+/// Once output is dropped, [`interactive_ask`] refuses to ask, since the user
+/// may not have seen what the question is about.
+pub fn ignore_broken_pipe(result: io::Result<()>) {
+    match result {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+            OUTPUT_LOST.store(true, Ordering::Relaxed);
+        }
+        Err(err) => panic!("failed printing output: {err}"),
+    }
+}
+
+/// Prints a line to stdout as `println!` does, but drops it once the reader has
+/// closed the pipe. See [`ignore_broken_pipe`].
+macro_rules! outln {
+    () => {
+        $crate::utils::outln!("")
+    };
+    ($($arg:tt)*) => {
+        $crate::utils::ignore_broken_pipe(std::io::Write::write_fmt(
+            &mut std::io::stdout(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        ))
+    };
+}
+pub(crate) use outln;
+
+/// Prints a line to stderr as `eprintln!` does, but drops it once the reader
+/// has closed the pipe. See [`ignore_broken_pipe`].
+macro_rules! errln {
+    () => {
+        $crate::utils::errln!("")
+    };
+    ($($arg:tt)*) => {
+        $crate::utils::ignore_broken_pipe(std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        ))
+    };
+}
+pub(crate) use errln;
+
+/// Fails once output was dropped, since the user may not have seen the plan
+/// or list that a prompt refers to. Call it before asking anything.
+pub fn ensure_output_shown() -> SoarResult<()> {
+    if OUTPUT_LOST.load(Ordering::Relaxed) {
+        return Err(SoarError::Custom(
+            "output was lost to a closed pipe, so the prompt cannot be answered".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Prints `ques` and reads one line of answer from stdin, trimmed.
 ///
 /// A closed stdin is an error rather than an empty answer, so a prompt that
-/// repeats until it gets a valid answer stops instead of spinning.
+/// repeats until it gets a valid answer stops instead of spinning. A prompt
+/// that cannot be shown is an error too, so nothing is answered unseen. For
+/// the same reason, a prompt after output was dropped is an error. See
+/// [`ensure_output_shown`].
 pub fn interactive_ask(ques: &str) -> SoarResult<String> {
-    print!("{ques}");
+    ask(ques, &mut std::io::stdout(), &mut std::io::stdin().lock())
+}
 
-    std::io::stdout()
-        .flush()
-        .with_context(|| "flushing stdout stream".to_string())?;
+fn ask(ques: &str, output: &mut impl Write, input: &mut impl BufRead) -> SoarResult<String> {
+    ensure_output_shown()?;
+    write!(output, "{ques}")
+        .and_then(|()| output.flush())
+        .with_context(|| "writing a prompt to stdout".to_string())?;
 
-    read_answer(&mut std::io::stdin().lock())
+    read_answer(input)
 }
 
 fn read_answer(input: &mut impl BufRead) -> SoarResult<String> {
@@ -102,6 +186,27 @@ fn read_answer(input: &mut impl BufRead) -> SoarResult<String> {
     Ok(response.trim().to_owned())
 }
 
+/// Fails with `summary` when any package the user named failed or was not
+/// found.
+///
+/// A command handles every package it can before it calls this, so one bad
+/// package does not stop the others, and the exit status still shows that the
+/// command fell short.
+pub fn check_requested(summary: &str, failed: usize, not_found: usize) -> SoarResult<()> {
+    let problems: Vec<String> = [(failed, "failed"), (not_found, "not found")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(SoarError::Custom(format!(
+        "{summary}: {}",
+        problems.join(", ")
+    )))
+}
+
 /// Whether `answer` is an explicit yes. Anything else, an empty answer
 /// included, is a no.
 pub fn is_yes(answer: &str) -> bool {
@@ -112,8 +217,7 @@ pub struct Colored<T: Display>(pub Color, pub T);
 
 impl<T: Display> Display for Colored<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let color = COLOR.read().unwrap();
-        if *color {
+        if color_enabled() {
             write!(f, "{}", self.0.prefix())?;
             self.1.fmt(f)?;
             write!(f, "{}", self.0.suffix())

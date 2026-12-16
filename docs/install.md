@@ -37,6 +37,15 @@ Licences and other side files are installed inside the package directory and
 are not linked. Removing a package unlinks only what points back into it, so a
 manual page or completion installed by your distribution is left alone.
 
+Soar does not replace a file in the bin directory that it did not create, such
+as a script of your own or a link to another location. The install continues
+without that command, and soar shows a warning that names the file. To use the
+command from the package, move your file away and reinstall the package.
+
+An install with portable directories needs a command to set them up. If your
+file blocks every command of the package and the package has no binary at its
+default path, the install fails with "portable setup needs a linked command".
+
 A desktop entry is linked into the desktop directory (`desktop_path`, for a
 user by default `~/.local/share/applications`) with `-soar` added to its name,
 as in `nvim-soar.desktop`, and its `Exec` runs the installed command. A desktop
@@ -51,13 +60,27 @@ own names, such as `default.desktop`, not under the name the app uses. Thus
 soar cannot tell the window class from the name, and does not add
 `StartupWMClass` to these entries.
 
+An icon is linked into the icons directory, which is
+`~/.local/share/icons/hicolor` for a user and `/usr/local/share/icons/hicolor`
+with `--system`. A PNG icon is resized to the nearest supported size and goes
+to that size's directory, as in `128x128/apps`. An SVG icon goes to
+`scalable/apps`. The link is named after the package with `-soar` added, as in
+`xed-soar.png`, and the `Icon` of the desktop entry is set to that name. The
+link to an icon file with a different name, such as the icon of a second
+entry, has the package name and then the file name, as in `tool-gui-soar.svg`
+for the `gui.svg` icon of `tool`. Thus two apps with the same display name
+keep their own icons. Soar replaces an icon link only when it points nowhere,
+into the same install, or to a file of the same name in another version of
+the package, which is a directory named after the package beside it. Soar
+leaves other icon links alone.
+
 ### onelf dependency sets
 
 An onelf package can run on a shared dependency set, such as GTK, instead of
 bundling it. Soar fetches each set the package pins, checks it against the
-pinned BLAKE3, keeps it in `onelf/platform` under the soar root, and links it
-into `~/.local/share/onelf/platform` (`/usr/local/share/onelf/platform` with
-`--system`). The onelf runtime looks there first, so launching the package
+pinned BLAKE3, keeps it in `onelf/platform` under the root of the profile the
+package installs into, and links it into `~/.local/share/onelf/platform`
+(`/usr/local/share/onelf/platform` with `--system`). The onelf runtime looks there first, so launching the package
 fetches nothing into `~/.cache/onelf`. Packages pinning the same set share one
 copy, and the set is removed with the last package that pins it.
 
@@ -65,6 +88,20 @@ If a set cannot be fetched, the install still succeeds and the package fetches
 the set itself the first time it runs. A package packed with an onelf runtime
 from before this directory existed does not look there, and keeps fetching its
 sets into its own cache until it is rebuilt.
+
+## When an Install Fails
+
+When a download, a checksum check or another step fails before soar records
+the install, soar deletes the package directory and the record of the failed
+install. A version that was already installed stays installed and active.
+The exception is a download that stopped part way and that the server can
+continue. Soar keeps it, and the next install of the same version continues
+the download. A `post_install` hook runs after soar records the install, so
+its failure does not remove the install.
+
+Soar does not install into a package directory that it did not create. If such
+a directory has the name of the package, the install fails and the directory
+stays as it is. Move it away and install again.
 
 ## Basic Installation
 
@@ -121,6 +158,8 @@ soar add ripgrep/rg
 
 The older `<package>#<pkg_id>` form still works and warns. Repositories
 publishing the declarative format have no package id, so prefer the family.
+The `<package>#all` selector was removed, and soar refuses it with an
+error. Install by name, or use `<family>/<package>` to pick one variant.
 
 ### Specific repository
 
@@ -150,8 +189,13 @@ Example: install the `soar` package and pin it at version `0.5.2`.
 soar add soar@0.5.2
 ```
 
+`soar update` skips a pinned package. See
+[Pinned Packages](./update.md#pinned-packages).
+
 ::: warning No unpin yet
 Currently there is no way to unpin the package. This will be introduced gradually.
+To get a newer version, install it beside the pinned one with
+`soar add <package> --keep`.
 :::
 
 ### URL
@@ -224,6 +268,10 @@ token in the URL does not show in the package list. The name comes from the
 path of the URL, not from the query. Use `--name` to give such a package a
 better name.
 
+A URL with another identity installs as another package, even when it gives
+the same name. The new install runs, and the other one stays installed.
+[`soar use`](./use.md) switches between them.
+
 ### Local file
 
 You can install a file that is already on disk. Soar copies it into its packages directory. The path must look like a path, so a file in the current directory is written as `./file`.
@@ -252,15 +300,6 @@ Example: install the `bat` and `7z` packages.
 
 ```sh
 soar add bat 7z
-```
-
-## Installing Every Variant
-
-To install every variant a repository publishes under one name, use `#all`.
-This finds each package called `cat` and prompts you to choose.
-
-```sh
-soar add 'cat#all'
 ```
 
 ## Portable Installation
@@ -463,6 +502,13 @@ soar add obsidian.AppImage \
   --portable-home /media/usb/obsidian/home \
   --portable-config /media/usb/obsidian/config
 ```
+
+## Exit Status
+
+Soar installs every package that it can. If a named package is not found or
+fails to install, soar exits with status 1 after it handles the other
+packages. A package that is already installed is skipped, and the command can
+still exit with status 0. See [Exit Status](./cli-reference.md#exit-status).
 
 ## Troubleshooting
 

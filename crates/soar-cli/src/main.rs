@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{IsTerminal as _, Read},
+    io::{IsTerminal as _, Read, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Command,
@@ -315,19 +315,24 @@ fn handle_system_mode(command: &cli::Commands) -> SoarResult<()> {
     if !forwarded.is_empty() {
         command.arg("env").args(&forwarded);
     }
+    command.arg(&current_exe);
+    // The reset environment drops `NO_COLOR`, so the decision goes as a flag.
+    let has_flag = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--no-color");
+    if !utils::color_enabled() && !has_flag {
+        command.arg("--no-color");
+    }
 
-    let status = command
-        .arg(&current_exe)
-        .args(&args)
-        .status()
-        .with_context(|| {
-            format!(
-                "executing {} {:?} {:?}",
-                escalation_cmd.display(),
-                current_exe,
-                args
-            )
-        })?;
+    let status = command.args(&args).status().with_context(|| {
+        format!(
+            "executing {} {:?} {:?}",
+            escalation_cmd.display(),
+            current_exe,
+            args
+        )
+    })?;
 
     std::process::exit(status.code().unwrap_or(1));
 }
@@ -535,14 +540,17 @@ fn open_in_editor(editor: &str, path: &Path) -> SoarResult<()> {
 
 async fn handle_cli() -> SoarResult<()> {
     let mut args = Args::parse();
+
+    let terminals = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if args.no_color || !utils::wants_color(std::env::var_os("NO_COLOR").as_deref(), terminals) {
+        *COLOR.write().unwrap() = false;
+        console::set_colors_enabled(false);
+        console::set_colors_enabled_stderr(false);
+    }
+
     expand_stdin(&mut args.command)?;
 
     setup_logging(&args);
-
-    if args.no_color {
-        let mut color = COLOR.write().unwrap();
-        *color = false;
-    }
 
     if args.no_progress {
         let mut progress = utils::PROGRESS.write().unwrap();
@@ -681,9 +689,10 @@ async fn handle_cli() -> SoarResult<()> {
                 cli::Commands::Search {
                     query,
                     case_sensitive,
+                    exact,
                     limit,
                 } => {
-                    search_packages(&ctx, query, case_sensitive, limit).await?;
+                    search_packages(&ctx, query, case_sensitive, exact, limit).await?;
                 }
                 cli::Commands::Query {
                     query,
@@ -800,7 +809,10 @@ async fn handle_cli() -> SoarResult<()> {
                 }
                 cli::Commands::PluginManifest => {
                     let profiles: Vec<String> = get_config().profile.keys().cloned().collect();
-                    print!("{}", plugin_manifest::manifest(&profiles));
+                    utils::ignore_broken_pipe(
+                        std::io::stdout()
+                            .write_all(plugin_manifest::manifest(&profiles).as_bytes()),
+                    );
                 }
                 cli::Commands::Url {
                     url,
@@ -897,7 +909,9 @@ async fn handle_cli() -> SoarResult<()> {
                     shell,
                 } => {
                     let mut cmd = cli::Args::command();
-                    clap_complete::generate(shell, &mut cmd, "soar", &mut std::io::stdout());
+                    let mut script = Vec::new();
+                    clap_complete::generate(shell, &mut cmd, "soar", &mut script);
+                    utils::ignore_broken_pipe(std::io::stdout().write_all(&script));
                 }
                 _ => unreachable!(),
             }
@@ -922,18 +936,19 @@ async fn handle_cli() -> SoarResult<()> {
 #[tokio::main]
 async fn main() {
     miette::set_hook(Box::new(|_| {
-        Box::new(
-            miette::MietteHandlerOpts::new()
-                .terminal_links(true)
-                .unicode(true)
-                .context_lines(2)
-                .build(),
-        )
+        let mut opts = miette::MietteHandlerOpts::new()
+            .terminal_links(true)
+            .unicode(true)
+            .context_lines(2);
+        if !utils::color_enabled() {
+            opts = opts.color(false);
+        }
+        Box::new(opts.build())
     }))
     .ok();
 
     if let Err(err) = handle_cli().await {
-        eprintln!("{:?}", miette::Report::new(err));
+        utils::errln!("{:?}", miette::Report::new(err));
         // Anything driving soar reads the exit code to know whether the work
         // happened, so a failure has to say so.
         std::process::exit(1);

@@ -1167,7 +1167,8 @@ async fn replace_with_failed_mapping(
             Some(&mappings),
             None,
             None,
-            pending.as_mut()
+            pending.as_mut(),
+            false,
         )
         .is_err()
     );
@@ -1437,11 +1438,7 @@ async fn retrying_apply_without_portable_paths_leaves_no_failed_home_link() {
     let report = execute_apply(&fx.ctx, diff, false, entry).await.unwrap();
     assert_eq!(report.failed.len(), 1);
     let db = fx.ctx.diesel_core_db().unwrap();
-    let pending = db
-        .with_conn(CoreRepository::list_broken)
-        .unwrap()
-        .pop()
-        .unwrap();
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
     let data = fx.root.path().join("data/hello.home");
     assert!(
         data.is_dir(),
@@ -1454,10 +1451,8 @@ async fn retrying_apply_without_portable_paths_leaves_no_failed_home_link() {
     let report = execute_apply(&fx.ctx, diff, false, entry).await.unwrap();
     assert_eq!(report.installed_count, 1);
     let installed = installed_local(db, "hello", None, None).unwrap().unwrap();
-    assert_eq!(installed.id, pending.id as u64);
-    assert_eq!(installed.installed_path, pending.installed_path);
     assert!(
-        db.with_conn(|c| CoreRepository::get_portable(c, pending.id))
+        db.with_conn(|c| CoreRepository::get_portable(c, installed.id as i32))
             .unwrap()
             .is_none()
     );
@@ -1471,18 +1466,16 @@ async fn retrying_apply_without_portable_paths_leaves_no_failed_home_link() {
 }
 
 #[tokio::test]
-async fn retrying_apply_can_replace_its_own_extraction_scratch() {
-    if rerun_with_fixture_paths("retrying_apply_can_replace_its_own_extraction_scratch") {
+async fn a_failed_post_download_hook_leaves_nothing_for_the_retry() {
+    if rerun_with_fixture_paths("a_failed_post_download_hook_leaves_nothing_for_the_retry") {
         return;
     }
     retry_archive("post_download").await;
 }
 
 #[tokio::test]
-async fn retrying_apply_can_download_after_promoting_a_directory_with_the_package_name() {
-    if rerun_with_fixture_paths(
-        "retrying_apply_can_download_after_promoting_a_directory_with_the_package_name",
-    ) {
+async fn a_failed_post_extract_hook_leaves_nothing_for_the_retry() {
+    if rerun_with_fixture_paths("a_failed_post_extract_hook_leaves_nothing_for_the_retry") {
         return;
     }
     retry_archive("post_extract").await;
@@ -1496,13 +1489,15 @@ async fn retry_archive(hook: &str) {
     let port = serve_with_head(gzip.to_vec(), false);
     let entry = fx.root.path().join("soar.stav");
     let entry = entry.to_str().unwrap();
+    let flag = fx.root.path().join("retry");
+    let flag = flag.display();
     fs::write(
         entry,
         format!(
             r#"package hello {{
   url = "http://127.0.0.1:{port}/hello.gz"
   version = "1"
-  hooks {{ {hook} = "test -f .retry || {{ : > .retry && exit 13; }}" }}
+  hooks {{ {hook} = "test -f '{flag}' || {{ : > '{flag}' && exit 13; }}" }}
 }}
 "#
         ),
@@ -1513,41 +1508,27 @@ async fn retry_archive(hook: &str) {
             .unwrap()
             .resolved_packages()
     };
+    let packages = fx.root.path().join("packages");
+    let entries = || {
+        fs::read_dir(&packages)
+            .map(|d| d.count())
+            .unwrap_or_default()
+    };
 
     let diff = compute_diff(&fx.ctx, &resolve(), false).await.unwrap();
     let report = execute_apply(&fx.ctx, diff, false, entry).await.unwrap();
     assert_eq!(report.failed.len(), 1);
     let db = fx.ctx.diesel_core_db().unwrap();
-    let pending = db
-        .with_conn(CoreRepository::list_broken)
-        .unwrap()
-        .pop()
-        .unwrap();
-    let dir = Path::new(&pending.installed_path);
-    assert!(dir.join(".retry").is_file());
-    let cache = dir.join("hello");
-    let extracted = dir.join("SOAR_AUTOEXTRACT/hello");
-    if hook == "post_download" {
-        assert_eq!(fs::read(&cache).unwrap(), gzip);
-        assert_eq!(fs::read(&extracted).unwrap(), program);
-        fs::write(&extracted, b"stale").unwrap();
-    } else {
-        // Model a post-extraction layout that has taken the archive's
-        // former place. A retry must still use "hello" as the gzip basename.
-        assert_eq!(fs::read(&cache).unwrap(), program);
-        fs::rename(&cache, dir.join("runner")).unwrap();
-        fs::create_dir(&cache).unwrap();
-        fs::rename(dir.join("runner"), cache.join("runner")).unwrap();
-    }
+    assert_eq!(db.with_conn(CoreRepository::count).unwrap(), 0);
+    assert_eq!(entries(), 0);
 
     let diff = compute_diff(&fx.ctx, &resolve(), false).await.unwrap();
     let report = execute_apply(&fx.ctx, diff, false, entry).await.unwrap();
     assert_eq!(report.installed_count, 1);
     let installed = installed_local(db, "hello", None, None).unwrap().unwrap();
-    assert_eq!(installed.id, pending.id as u64);
+    let dir = Path::new(&installed.installed_path);
     assert_eq!(fs::read(fx.root.path().join("bin/hello")).unwrap(), program);
-    assert_eq!(fs::read(cache).unwrap(), program);
-    assert!(!extracted.exists());
+    assert_eq!(fs::read(dir.join("hello")).unwrap(), program);
     assert!(
         !fs::read_dir(dir)
             .unwrap()
@@ -2403,7 +2384,7 @@ async fn verifying_an_install_of_the_declared_url_keeps_its_family() {
 }
 
 #[tokio::test]
-async fn keeping_every_variant_installs_only_the_newest_release() {
+async fn keeping_versions_of_a_pkg_id_installs_only_the_newest_release() {
     use crate::{
         install::resolve_packages,
         types::{InstallOptions, ResolveResult},
@@ -2420,102 +2401,31 @@ async fn keeping_every_variant_installs_only_the_newest_release() {
         ..Default::default()
     };
 
-    for query in ["foo#all", "#foo"] {
-        let results = resolve_packages(&fx.ctx, &[query.to_owned()], &keep)
-            .await
-            .unwrap();
-        let [ResolveResult::Resolved(targets)] = results.as_slice() else {
-            panic!("{query} did not resolve");
-        };
-        let versions: Vec<&str> = targets.iter().map(|t| t.package.version.as_str()).collect();
-        assert_eq!(versions, ["3.0"], "{query}");
-        assert!(targets[0].keep_others, "{query}");
-    }
-}
-
-#[tokio::test]
-async fn keeping_every_variant_installs_a_variant_another_one_does_not_cover() {
-    use crate::{
-        install::resolve_packages,
-        types::{InstallOptions, ResolveResult},
-    };
-
-    let in_family = |family: &str, bsum: &str| {
-        entry("2.0", bsum, "foo").replace(
-            r#""pkg_id":"foo""#,
-            &format!(r#""pkg_id":"foo","pkg_family":"{family}""#),
-        )
-    };
-    let fx = fixture(&[in_family("a", "aa"), in_family("b", "bb")]);
-    fx.ctx
-        .diesel_core_db()
-        .unwrap()
-        .with_conn(|conn| {
-            CoreRepository::insert(
-                conn,
-                &NewPackage {
-                    repo_name: REPO,
-                    pkg_id: Some("foo"),
-                    pkg_name: "foo",
-                    pkg_family: Some("a"),
-                    version: "2.0",
-                    installed_path: "/packages/foo",
-                    installed_date: "2026-12-12 00:00:00",
-                    profile: "default",
-                    is_installed: true,
-                    ..Default::default()
-                },
-            )
-        })
-        .unwrap();
-    let keep = InstallOptions {
-        keep: true,
-        ..Default::default()
-    };
-
-    let results = resolve_packages(&fx.ctx, &["foo#all".to_owned()], &keep)
+    let results = resolve_packages(&fx.ctx, &["#foo".to_owned()], &keep)
         .await
         .unwrap();
     let [ResolveResult::Resolved(targets)] = results.as_slice() else {
-        let kinds: Vec<&str> = results
-            .iter()
-            .map(|r| {
-                match r {
-                    ResolveResult::Resolved(_) => "resolved",
-                    ResolveResult::Ambiguous(_) => "ambiguous",
-                    ResolveResult::NotFound(_) => "not found",
-                    ResolveResult::AlreadyInstalled {
-                        ..
-                    } => "installed",
-                }
-            })
-            .collect();
-        panic!("foo#all did not resolve: {kinds:?}");
+        panic!("#foo did not resolve");
     };
-    let families: Vec<Option<&str>> = targets
-        .iter()
-        .map(|t| t.package.pkg_family.as_deref())
-        .collect();
-    assert_eq!(families, [Some("b")]);
+    let versions: Vec<&str> = targets.iter().map(|t| t.package.version.as_str()).collect();
+    assert_eq!(versions, ["3.0"]);
+    assert!(targets[0].keep_others);
 }
 
 #[tokio::test]
-async fn every_variant_of_a_version_no_variant_offers_is_not_found() {
-    use crate::{
-        install::resolve_packages,
-        types::{InstallOptions, ResolveResult},
-    };
+async fn the_removed_all_selector_installs_nothing() {
+    use crate::{install::resolve_packages, types::InstallOptions};
 
     let fx = fixture(&[entry("1.0", "aa", "foo")]);
 
-    let results = resolve_packages(
-        &fx.ctx,
-        &["foo#all@2.0".to_owned()],
-        &InstallOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(results.as_slice(), [ResolveResult::NotFound(_)]));
+    let err = resolve_packages(&fx.ctx, &["foo#all".to_owned()], &InstallOptions::default())
+        .await
+        .err()
+        .expect("foo#all resolved");
+    assert!(
+        err.to_string().contains("#all selector was removed"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -2561,24 +2471,4 @@ async fn a_family_is_not_installed_by_another_family_of_its_version() {
         panic!("b/foo did not resolve to an install");
     };
     assert_eq!(targets[0].package.pkg_family.as_deref(), Some("b"));
-}
-
-#[tokio::test]
-async fn every_variant_of_a_version_no_variant_offers_is_not_offered_to_choose() {
-    use crate::{
-        install::resolve_packages,
-        types::{InstallOptions, ResolveResult},
-    };
-
-    let other = entry("3.0", "bb", "foo").replace(r#""pkg_id":"foo""#, r#""pkg_id":"foo-alt""#);
-    let fx = fixture(&[entry("1.0", "aa", "foo"), other]);
-
-    let results = resolve_packages(
-        &fx.ctx,
-        &["foo#all@2.0".to_owned()],
-        &InstallOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(results.as_slice(), [ResolveResult::NotFound(_)]));
 }
