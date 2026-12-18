@@ -77,11 +77,37 @@ leaves other icon links alone.
 Some apps add their own desktop entry when they start, and the desktop then
 shows the app twice. To install such an app without a desktop entry or icon
 from soar, pass `--no-desktop`. Updates of the package, installs of its
-other versions and [`soar use`](./use.md) keep this setting. An install with this setting removes
-the desktop entries and icons that soar linked for the install that it
-replaces. As at [removal](./remove.md), this does not include entries and icons
-in a subdirectory of the package. In `soar.stav`, set
+other versions and [`soar use`](./use.md) keep this setting. In `soar.stav`, set
 `desktop_integration = false` in the block of the package.
+
+Soar uses the first of these rules that applies:
+
+1. A package installed with `--no-desktop`, or with `desktop_integration` in
+   its block, follows that setting.
+2. A package that its repository index marks without desktop integration gets
+   no entries or icons.
+3. A package from a repository follows the `desktop_integration` setting of
+   that repository. This setting comes from
+   [`settings`](./configuration.md#settings) when the repository does not set
+   it.
+4. A package installed from a URL or a local file follows `desktop_integration`
+   in `settings`, and gets entries and icons when it is not set.
+
+When these rules give no entries or icons, the install also removes the ones
+that soar linked for the install that it replaces. Thus an update or a
+reinstall removes them after a setting turns them off. As at
+[removal](./remove.md), this does not include entries and icons in a
+subdirectory of the package.
+
+An update of a variant that is not the linked one does not take the entries
+of the linked variant because of its own `desktop_integration = true`. For
+such an update, only rules 2 to 4 can turn the entries on.
+
+After it links or removes an icon, Soar updates the modification time of the
+`hicolor` directory, which tells GNOME Shell and GTK to read the icons again.
+They then also stop using an `icon-theme.cache` in that directory, since it is
+older than the directory. Thus the app shows its icon the next time they read
+the theme, without a restart of the shell.
 
 ### onelf dependency sets
 
@@ -231,6 +257,7 @@ When installing from a URL, Soar attempts to automatically detect package metada
 | `--binary-only` | Install only binaries, skip other files |
 | `--no-desktop` | Do not add a desktop entry or icon for the package |
 | `--no-verify` | Skip checksum and signature verification |
+| `--no-arch-check` | Install a package built for a machine this system does not run |
 | `--portable [DIR]` | Set portable dir for home & config (optional value) |
 | `--portable-home [DIR]` | Set custom home directory (optional value) |
 | `--portable-config [DIR]` | Set custom config directory (optional value) |
@@ -467,6 +494,36 @@ Example: install a package from a trusted development build.
 ```sh
 soar add https://internal.example.com/builds/myapp.appimage --no-verify
 ```
+
+### Packages for another architecture
+
+After the download, and before it links any command, Soar reads the ELF header
+of each program and shared library in the package. When all of them are built
+for machines that this system does not run, Soar refuses the install, and an
+install that it was to replace stays. For example, an `aarch64` AppImage does
+not install on an `x86_64` system. An `x86_64` system also runs `i386`
+programs, and an `aarch64` system also runs 32-bit Arm programs. A package with
+one program for this system installs, since an archive can ship programs for
+several machines. Soar does not check a package that has no ELF programs, such
+as one of scripts, and it does not check a recipe, which names the
+architecture of each artifact itself. If Soar cannot read a directory of the
+package and finds no program that runs on this system, the install fails,
+since that directory can hold the programs.
+
+If your system runs such programs through an emulator, such as qemu with
+`binfmt_misc`, install the package with `--no-arch-check`:
+
+```sh
+soar add https://example.com/app-aarch64.AppImage --no-arch-check
+```
+
+Soar records that the package was installed this way. Updates, reinstalls and
+installs of other versions of the package keep this setting, so they need no
+flag. In `soar.stav`, set `arch_check = false` in the block of the package.
+Set `arch_check = true` there to check the package again. `soar apply` and
+updates of the declared package use the setting, and an install that passes
+the check clears the recorded exemption. A plain `soar install` keeps the
+recorded exemption.
 
 ### Show package information
 
